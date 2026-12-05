@@ -34,6 +34,7 @@ FEATURES: tuple[Feature, ...] = (
     Feature("ban", "バン", "moderation", "メンバーのバンとバン解除"),
     Feature("audit_log", "監査ログ", "moderation", "運営操作をDBに記録する"),
     Feature("embed_post", "埋め込み投稿", "foundation", "/埋め込み投稿 でEmbedを投稿する"),
+    Feature("embed_schedule", "埋め込み定期再投稿", "moderation", "登録したEmbedを毎日複数時刻に自動で再投稿する"),
     Feature("info_panel", "案内パネル", "foundation", "カテゴリ案内用の常設パネル"),
 )
 

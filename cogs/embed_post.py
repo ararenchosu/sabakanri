@@ -11,21 +11,34 @@ posting it.
 was run in, loads the chosen one into the same editor, and overwrites
 the original message in place on save, preserving embed elements the
 editor does not manage (fields, author, thumbnail, ...).
+
+/埋め込み定期登録 opens the same editor in schedule mode: the final
+action asks for up to five daily JST times and registers a recurring
+repost (schema v2 ``embed_schedules``).  A one-minute background loop
+reposts due schedules — the previous copy is deleted and a fresh one
+posted at the bottom of the channel — surviving restarts purely from
+DB state.  /埋め込み定期一覧 manages the guild's schedules.
 """
 
 from __future__ import annotations
 
+import json
+import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from config.defaults import DEFAULT_EMBED_COLOR
+from database.repositories import EmbedSchedule
 from services.permissions import is_admin
-from utils.timeutil import format_jst
+from utils.timeutil import JST, format_jst
 from utils.validation import is_valid_http_url, parse_color
+
+logger = logging.getLogger("universal_bot.embed_post")
 
 TITLE_MAX = 256
 BODY_MAX = 4000
@@ -262,6 +275,92 @@ def merge_draft_into_embed(
     return merged
 
 
+# -- /埋め込み定期登録 helpers (pure functions, unit tested) ---------
+
+MAX_SCHEDULE_TIMES = 5
+_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+
+
+def parse_times(text: str) -> list[str]:
+    """Parse comma-separated ``HH:MM`` times into a sorted list.
+
+    Accepts half-width commas and the Japanese ``、`` separator.
+    Entries are normalised to zero-padded ``HH:MM``, de-duplicated and
+    sorted ascending.  Raises ``ValueError`` with a user-facing
+    Japanese message on empty input, bad format, out-of-range values
+    or more than :data:`MAX_SCHEDULE_TIMES` distinct times.
+    """
+    if text is None or not text.strip():
+        raise ValueError(
+            "時刻を1つ以上入力してください（例: 07:00, 12:00, 21:00）。"
+        )
+    normalised = text.replace("、", ",")
+    parts = [part.strip() for part in normalised.split(",")]
+    times: set[str] = set()
+    for part in parts:
+        match = _TIME_RE.match(part)
+        if match is None:
+            raise ValueError(
+                f"時刻の形式が不正です: 「{part}」"
+                "（HH:MMの形式で入力してください）。"
+            )
+        hour, minute = int(match.group(1)), int(match.group(2))
+        if hour > 23 or minute > 59:
+            raise ValueError(
+                f"時刻の範囲が不正です: 「{part}」"
+                "（0:00〜23:59で入力してください）。"
+            )
+        times.add(f"{hour:02d}:{minute:02d}")
+    if len(times) > MAX_SCHEDULE_TIMES:
+        raise ValueError(
+            f"時刻は最大{MAX_SCHEDULE_TIMES}件までです。"
+        )
+    return sorted(times)
+
+
+def run_key_for(now_jst: datetime) -> str:
+    """The dedupe key of the run happening at *now_jst*."""
+    return f"{now_jst.date().isoformat()}:{now_jst.strftime('%H:%M')}"
+
+
+def is_due(
+    times: list[str] | tuple[str, ...],
+    now_jst: datetime,
+    last_run_key: str | None,
+) -> bool:
+    """True when a schedule with *times* must repost at *now_jst*.
+
+    Due exactly when the current JST ``HH:MM`` is one of the times
+    and this minute's run has not completed yet (``last_run_key``
+    differs), which is what makes restarts safe.
+    """
+    if now_jst.strftime("%H:%M") not in times:
+        return False
+    return last_run_key != run_key_for(now_jst)
+
+
+async def repost_schedule(bot: commands.Bot, schedule: EmbedSchedule) -> int:
+    """Replace a schedule's posted copy with a fresh one.
+
+    Deletes the previous message when there is one (a copy that is
+    already gone or cannot be deleted never blocks the repost) and
+    posts the stored embed at the bottom of the channel.  Returns the
+    new message id.  Raises when the channel cannot be resolved or
+    the post itself fails.
+    """
+    channel = bot.get_channel(schedule.channel_id)
+    if channel is None:
+        channel = await bot.fetch_channel(schedule.channel_id)
+    if schedule.message_id is not None and hasattr(channel, "get_partial_message"):
+        try:
+            await channel.get_partial_message(schedule.message_id).delete()  # type: ignore[union-attr]
+        except (discord.NotFound, discord.Forbidden):
+            pass
+    embed = discord.Embed.from_dict(schedule.embed_dict())
+    message = await channel.send(embed=embed)  # type: ignore[union-attr]
+    return int(message.id)
+
+
 # Field key -> (modal title, label, style, max_length)
 _FIELD_SPECS: dict[str, tuple[str, str, discord.TextStyle, int]] = {
     "title": ("タイトルを編集", "タイトル", discord.TextStyle.short, TITLE_MAX),
@@ -337,6 +436,30 @@ class _CustomHexModal(discord.ui.Modal, title="色をHEXで指定"):
             return
         self._editor.mode = None
         await self._editor._redraw_from_modal(interaction)
+
+
+class _ScheduleTimesModal(discord.ui.Modal, title="再投稿時刻を設定"):
+    """Times input for /埋め込み定期登録 (comma-separated HH:MM)."""
+
+    def __init__(self, editor: "EmbedEditorView") -> None:
+        super().__init__()
+        self._editor = editor
+        self._input: discord.ui.TextInput = discord.ui.TextInput(
+            label="再投稿時刻（HH:MM、カンマ区切り・最大5件）",
+            placeholder="07:00, 12:00, 21:00",
+            max_length=64,
+            required=True,
+        )
+        self.add_item(self._input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        """Validate the times, then register the schedule."""
+        try:
+            times = parse_times(self._input.value)
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        await self._editor._register_schedule(interaction, times)
 
 
 class _ActionSelect(discord.ui.Select):
@@ -441,12 +564,16 @@ class EmbedEditorView(discord.ui.View):
         target_channel: discord.abc.Messageable,
         *,
         edit_target: discord.Message | None = None,
+        purpose: str = "post",
     ) -> None:
         super().__init__(timeout=900)
         self.bot = bot
         self.guild_id = guild_id
         self.author_id = author_id
         self.target_channel = target_channel
+        # "post" (default) | "schedule" (/埋め込み定期登録).  Edit mode
+        # is selected by passing edit_target and keeps purpose "post".
+        self.purpose = purpose
         # Edit mode (/埋め込み編集): the message being overwritten and
         # its original embed, whose unmanaged elements are preserved.
         self.edit_target = edit_target
@@ -470,9 +597,18 @@ class EmbedEditorView(discord.ui.View):
         return self.edit_target is not None
 
     @property
+    def is_schedule_mode(self) -> bool:
+        """True when this editor registers a recurring repost."""
+        return self.purpose == "schedule"
+
+    @property
     def final_action_label(self) -> str:
         """Label of the finishing menu entry (post vs. overwrite)."""
-        return "上書き保存する" if self.is_edit_mode else "投稿する"
+        if self.is_edit_mode:
+            return "上書き保存する"
+        if self.is_schedule_mode:
+            return "時刻を設定して登録"
+        return "投稿する"
 
     # -- access control ------------------------------------------------
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -515,6 +651,15 @@ class EmbedEditorView(discord.ui.View):
                 "下のメニューから項目を編集し、最後に「上書き保存する」を"
                 "選んでください。エディタで扱わない要素（フィールド等）は"
                 "そのまま保持されます。"
+            )
+        if self.is_schedule_mode:
+            return (
+                "**埋め込み定期登録エディタ**（プレビュー表示中）\n"
+                f"投稿先: {target} ／ 色: `{format_hex(self.draft.color)}`\n"
+                "下のメニューから項目を編集し、最後に"
+                "「時刻を設定して登録」を選んでください。"
+                f"登録時にまず1回投稿され、毎日指定時刻（最大{MAX_SCHEDULE_TIMES}件）"
+                "に前回分を消して最下部へ再投稿されます。"
             )
         return (
             "**埋め込み投稿エディタ**（プレビュー表示中）\n"
@@ -587,11 +732,21 @@ class EmbedEditorView(discord.ui.View):
             await self._redraw(interaction)
             return
         if value == "post":
+            if self.is_schedule_mode:
+                try:
+                    await interaction.response.send_modal(
+                        _ScheduleTimesModal(self)
+                    )
+                except discord.NotFound:
+                    return
+                return
             await self._post(interaction)
             return
         if value == "cancel":
             if self.is_edit_mode:
                 text = "埋め込み編集をキャンセルしました。（元のメッセージは変更していません）"
+            elif self.is_schedule_mode:
+                text = "埋め込み定期登録をキャンセルしました。（登録していません）"
             else:
                 text = "埋め込み投稿をキャンセルしました。（投稿していません）"
             await self._finish(interaction, text)
@@ -675,6 +830,88 @@ class EmbedEditorView(discord.ui.View):
             f"投稿しました。メッセージID: `{message.id}`",
             embed=embed,
         )
+
+    async def _register_schedule(
+        self, interaction: discord.Interaction, times: list[str]
+    ) -> None:
+        """Save the schedule, post the first copy, close the editor.
+
+        Called from the times modal submit, whose interaction has not
+        been answered yet: the editor message itself is edited to
+        acknowledge, and the final summary is written onto it through
+        the stored message object after the (slower) first post.
+        """
+        try:
+            embed = self.draft.build_embed()
+        except ValueError as exc:
+            try:
+                await interaction.response.send_message(
+                    str(exc), ephemeral=True
+                )
+            except discord.NotFound:
+                return
+            return
+        channel_id = int(getattr(self.target_channel, "id", 0))
+        schedule = await self.bot.schedule_repo.create(  # type: ignore[attr-defined]
+            self.guild_id,
+            channel_id,
+            json.dumps(embed.to_dict(), ensure_ascii=False),
+            times,
+            self.author_id,
+        )
+        self._disable_all()
+        self.stop()
+        try:
+            await interaction.response.edit_message(
+                content="定期再投稿を登録しています…", embed=embed, view=self
+            )
+        except discord.NotFound:
+            pass
+        posted_id: int | None = None
+        post_failed = False
+        try:
+            message = await self.target_channel.send(embed=embed)  # type: ignore[union-attr]
+            posted_id = int(message.id)
+        except (discord.Forbidden, discord.HTTPException):
+            post_failed = True
+        if posted_id is not None:
+            now_jst = datetime.now(JST)
+            run_key = (
+                run_key_for(now_jst)
+                if now_jst.strftime("%H:%M") in times
+                else None
+            )
+            await self.bot.schedule_repo.update_run(  # type: ignore[attr-defined]
+                self.guild_id, schedule.id, posted_id, run_key
+            )
+        await self.bot.audit_service.log(  # type: ignore[attr-defined]
+            self.guild_id,
+            self.author_id,
+            "embed_schedule.create",
+            target_id=schedule.id,
+            detail=f"channel={channel_id} times={','.join(times)} "
+            f"message={posted_id or ''}",
+        )
+        mention = getattr(self.target_channel, "mention", None)
+        target = mention or f"#{getattr(self.target_channel, 'name', '不明')}"
+        lines = [
+            "定期再投稿を登録しました。",
+            f"投稿先: {target} ／ 時刻: {', '.join(times)}（毎日・JST）",
+        ]
+        if posted_id is not None:
+            lines.append(f"初回の投稿が完了しました。メッセージID: `{posted_id}`")
+        elif post_failed:
+            lines.append(
+                "初回の投稿に失敗しました（投稿先への送信権限を確認してください）。"
+                "登録は保存されており、次回時刻に再投稿を試みます。"
+            )
+        if self.message is not None:
+            try:
+                await self.message.edit(
+                    content="\n".join(lines), embed=embed, view=self
+                )
+            except (discord.NotFound, discord.HTTPException):
+                return
 
     async def _save_edit(self, interaction: discord.Interaction) -> None:
         """Overwrite the original message with the merged embed."""
@@ -851,11 +1088,402 @@ class EmbedEditPickerView(discord.ui.View):
         self.stop()
 
 
+# -- /埋め込み定期一覧 picker / management (session views) ----------
+
+
+def schedule_label(schedule: EmbedSchedule) -> str:
+    """Select label for one schedule: its embed's picker label."""
+    try:
+        embed = discord.Embed.from_dict(schedule.embed_dict())
+    except (ValueError, TypeError, KeyError):
+        return UNTITLED_LABEL
+    return picker_option_label(embed)
+
+
+def schedule_description(
+    bot: commands.Bot, schedule: EmbedSchedule
+) -> str:
+    """Select description: channel name (or id) plus the times."""
+    channel = bot.get_channel(schedule.channel_id)
+    name = getattr(channel, "name", None) or str(schedule.channel_id)
+    text = f"#{name} ／ {', '.join(schedule.times)}"
+    if len(text) > LABEL_MAX:
+        text = text[: LABEL_MAX - 1] + "…"
+    return text
+
+
+class _ScheduleTimesEditModal(discord.ui.Modal, title="再投稿時刻を編集"):
+    """Times edit modal for one schedule, pre-filled with its times."""
+
+    def __init__(self, manage: "EmbedScheduleManageView") -> None:
+        super().__init__()
+        self._manage = manage
+        self._input: discord.ui.TextInput = discord.ui.TextInput(
+            label="再投稿時刻（HH:MM、カンマ区切り・最大5件）",
+            placeholder="07:00, 12:00, 21:00",
+            max_length=64,
+            required=True,
+            default=", ".join(manage.schedule.times),
+        )
+        self.add_item(self._input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        """Validate and save the new times, then redraw management."""
+        try:
+            times = parse_times(self._input.value)
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        manage = self._manage
+        await manage.bot.schedule_repo.update_times(  # type: ignore[attr-defined]
+            manage.guild_id, manage.schedule.id, times
+        )
+        refreshed = await manage.bot.schedule_repo.get(  # type: ignore[attr-defined]
+            manage.guild_id, manage.schedule.id
+        )
+        if refreshed is not None:
+            manage.schedule = refreshed
+        await manage._redraw_from_modal(interaction)
+
+
+class _ScheduleManageSelect(discord.ui.Select):
+    """Management menu for one schedule."""
+
+    def __init__(self, manage: "EmbedScheduleManageView") -> None:
+        super().__init__(
+            placeholder="操作を選んでください",
+            custom_id="universal:embed_schedule:manage",
+            row=0,
+            options=[
+                discord.SelectOption(label="時刻を編集", value="edit_times"),
+                discord.SelectOption(
+                    label="今すぐ再投稿", value="repost_now", emoji="🔁"
+                ),
+                discord.SelectOption(
+                    label="削除", value="delete", emoji="🗑️"
+                ),
+            ],
+        )
+        self._manage = manage
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        value = self.values[0] if self.values else ""
+        await self._manage.handle_action(interaction, value)
+
+
+class EmbedScheduleManageView(discord.ui.View):
+    """Session management view for one schedule; state lives here."""
+
+    def __init__(
+        self,
+        bot: commands.Bot,
+        guild_id: int,
+        author_id: int,
+        schedule: EmbedSchedule,
+    ) -> None:
+        super().__init__(timeout=900)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.author_id = author_id
+        self.schedule = schedule
+        self.message: discord.Message | None = None
+        self.add_item(_ScheduleManageSelect(self))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Only the admin who opened the list may manage schedules."""
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                "この管理メニューは実行した管理者だけが操作できます。",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    async def on_timeout(self) -> None:
+        """Disable the view when the session expires."""
+        for item in self.children:
+            item.disabled = True  # type: ignore[attr-defined]
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except (discord.NotFound, discord.HTTPException):
+                return
+
+    def _summary_text(self) -> str:
+        schedule = self.schedule
+        channel = self.bot.get_channel(schedule.channel_id)
+        mention = getattr(channel, "mention", None)
+        target = mention or f"#{getattr(channel, 'name', schedule.channel_id)}"
+        message = (
+            f"`{schedule.message_id}`"
+            if schedule.message_id is not None
+            else "（未投稿）"
+        )
+        return (
+            f"**定期再投稿の管理**: {schedule_label(schedule)}\n"
+            f"投稿先: {target} ／ 時刻: {', '.join(schedule.times)}"
+            "（毎日・JST）\n"
+            f"現在の投稿メッセージID: {message}\n"
+            "下のメニューから操作を選んでください。"
+        )
+
+    async def _redraw(self, interaction: discord.Interaction) -> None:
+        """Defer (once) and edit the management message; never raises."""
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.defer()
+            await interaction.edit_original_response(
+                content=self._summary_text(), view=self
+            )
+        except discord.NotFound:
+            return
+
+    async def _redraw_from_modal(self, interaction: discord.Interaction) -> None:
+        """Redraw after a modal submit; never raises."""
+        try:
+            await interaction.response.edit_message(
+                content=self._summary_text(), view=self
+            )
+        except discord.NotFound:
+            return
+
+    async def handle_action(
+        self, interaction: discord.Interaction, value: str
+    ) -> None:
+        """Dispatch one management-menu selection."""
+        if value == "edit_times":
+            try:
+                await interaction.response.send_modal(
+                    _ScheduleTimesEditModal(self)
+                )
+            except discord.NotFound:
+                return
+            return
+        if value == "repost_now":
+            await self._repost_now(interaction)
+            return
+        if value == "delete":
+            await self._delete(interaction)
+            return
+
+    async def _repost_now(self, interaction: discord.Interaction) -> None:
+        """Delete the current copy and post a fresh one right away."""
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.defer()
+        except discord.NotFound:
+            return
+        try:
+            new_id = await repost_schedule(self.bot, self.schedule)
+        except (discord.Forbidden, discord.HTTPException, ValueError) as exc:
+            logger.warning(
+                "manual repost failed schedule=%s: %s", self.schedule.id, exc
+            )
+            try:
+                await interaction.followup.send(
+                    "再投稿に失敗しました（投稿先への権限を確認してください）。",
+                    ephemeral=True,
+                )
+            except discord.NotFound:
+                return
+            return
+        await self.bot.schedule_repo.update_run(  # type: ignore[attr-defined]
+            self.guild_id, self.schedule.id, new_id
+        )
+        await self.bot.audit_service.log(  # type: ignore[attr-defined]
+            self.guild_id,
+            self.author_id,
+            "embed_schedule.repost",
+            target_id=self.schedule.id,
+            detail=f"channel={self.schedule.channel_id} message={new_id}",
+        )
+        refreshed = await self.bot.schedule_repo.get(  # type: ignore[attr-defined]
+            self.guild_id, self.schedule.id
+        )
+        if refreshed is not None:
+            self.schedule = refreshed
+        try:
+            await interaction.followup.send(
+                f"再投稿しました。メッセージID: `{new_id}`", ephemeral=True
+            )
+        except discord.NotFound:
+            return
+        await self._redraw(interaction)
+
+    async def _delete(self, interaction: discord.Interaction) -> None:
+        """Delete the schedule record only; the posted copy stays."""
+        schedule_id = self.schedule.id
+        await self.bot.schedule_repo.delete(self.guild_id, schedule_id)  # type: ignore[attr-defined]
+        await self.bot.audit_service.log(  # type: ignore[attr-defined]
+            self.guild_id,
+            self.author_id,
+            "embed_schedule.delete",
+            target_id=schedule_id,
+            detail=f"channel={self.schedule.channel_id}",
+        )
+        for item in self.children:
+            item.disabled = True  # type: ignore[attr-defined]
+        self.stop()
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.defer()
+            await interaction.edit_original_response(
+                content=(
+                    "定期再投稿の登録を削除しました。"
+                    "最後に投稿されたメッセージはそのまま残ります。"
+                ),
+                embed=None,
+                view=self,
+            )
+        except discord.NotFound:
+            return
+
+
+class _ScheduleListSelect(discord.ui.Select):
+    """Picker menu listing all schedules of one guild."""
+
+    def __init__(self, picker: "EmbedScheduleListView") -> None:
+        super().__init__(
+            placeholder="管理する定期再投稿を選んでください",
+            custom_id="universal:embed_schedule:list",
+            row=0,
+            options=[
+                discord.SelectOption(
+                    label=schedule_label(schedule),
+                    description=schedule_description(picker.bot, schedule),
+                    value=str(schedule.id),
+                )
+                for schedule in picker.schedules
+            ],
+        )
+        self._picker = picker
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        value = self.values[0] if self.values else ""
+        await self._picker.handle_select(interaction, value)
+
+
+class EmbedScheduleListView(discord.ui.View):
+    """Session picker for /埋め込み定期一覧; state lives here."""
+
+    def __init__(
+        self,
+        bot: commands.Bot,
+        guild_id: int,
+        author_id: int,
+        schedules: list[EmbedSchedule],
+    ) -> None:
+        super().__init__(timeout=900)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.author_id = author_id
+        self.schedules = schedules
+        self._by_id = {str(s.id): s for s in schedules}
+        self.message: discord.Message | None = None
+        self.add_item(_ScheduleListSelect(self))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Only the admin who ran /埋め込み定期一覧 may use the picker."""
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                "この選択メニューは実行した管理者だけが操作できます。",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    async def on_timeout(self) -> None:
+        """Disable the picker when the session expires."""
+        for item in self.children:
+            item.disabled = True  # type: ignore[attr-defined]
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except (discord.NotFound, discord.HTTPException):
+                return
+
+    async def handle_select(
+        self, interaction: discord.Interaction, value: str
+    ) -> None:
+        """Replace the picker with the management view for the choice."""
+        schedule = self._by_id.get(value)
+        if schedule is None:
+            try:
+                await interaction.response.send_message(
+                    "対象の定期再投稿が見つかりませんでした。",
+                    ephemeral=True,
+                )
+            except discord.NotFound:
+                return
+            return
+        manage = EmbedScheduleManageView(
+            self.bot, self.guild_id, self.author_id, schedule
+        )
+        try:
+            await interaction.response.edit_message(
+                content=manage._summary_text(), view=manage
+            )
+        except discord.NotFound:
+            return
+        manage.message = self.message
+        self.stop()
+
+
 class EmbedPost(commands.Cog):
-    """/埋め込み投稿 and /埋め込み編集 commands (administrators only)."""
+    """/埋め込み投稿, /埋め込み編集 and schedule commands (admins only)."""
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+
+    async def cog_load(self) -> None:
+        """Start the recurring-repost loop with the cog."""
+        self._repost_loop.start()
+
+    async def cog_unload(self) -> None:
+        """Stop the recurring-repost loop with the cog."""
+        self._repost_loop.cancel()
+
+    @tasks.loop(minutes=1)
+    async def _repost_loop(self) -> None:
+        """Repost every schedule whose JST time matches this minute.
+
+        All state lives in the DB (including ``last_run_key``), so a
+        restart neither loses a run nor posts one twice.  A failing
+        schedule is logged and skipped; the loop itself never dies.
+        """
+        if not self.bot.is_ready():
+            return
+        now_jst = datetime.now(JST)
+        try:
+            schedules = await self.bot.schedule_repo.list_all_enabled()  # type: ignore[attr-defined]
+        except Exception:
+            logger.exception("failed to load embed schedules")
+            return
+        for schedule in schedules:
+            if not is_due(schedule.times, now_jst, schedule.last_run_key):
+                continue
+            try:
+                new_id = await repost_schedule(self.bot, schedule)
+                await self.bot.schedule_repo.update_run(  # type: ignore[attr-defined]
+                    schedule.guild_id,
+                    schedule.id,
+                    new_id,
+                    run_key_for(now_jst),
+                )
+                logger.info(
+                    "reposted embed schedule id=%s guild=%s message=%s",
+                    schedule.id, schedule.guild_id, new_id,
+                )
+            except Exception:
+                logger.exception(
+                    "embed schedule repost failed id=%s guild=%s",
+                    schedule.id, schedule.guild_id,
+                )
+
+    @_repost_loop.before_loop
+    async def _before_repost_loop(self) -> None:
+        """Never tick before the bot is fully ready."""
+        await self.bot.wait_until_ready()
 
     @app_commands.command(
         name="埋め込み投稿",
@@ -974,6 +1602,104 @@ class EmbedPost(commands.Cog):
             wait=True,
         )
         view.message = picker_message
+
+    async def _check_schedule_admin(
+        self, interaction: discord.Interaction
+    ) -> bool:
+        """Admin + ``embed_schedule`` toggle gate for schedule commands."""
+        if not isinstance(interaction.user, discord.Member) or not is_admin(
+            interaction.user
+        ):
+            await interaction.response.send_message(
+                "このコマンドは管理者のみ使用できます。", ephemeral=True
+            )
+            return False
+        if not await self.bot.settings_service.is_feature_enabled(  # type: ignore[attr-defined]
+            interaction.guild.id, "embed_schedule"  # type: ignore[union-attr]
+        ):
+            await interaction.response.send_message(
+                "埋め込み定期再投稿はこのサーバーでOFFになっています。",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    @app_commands.command(
+        name="埋め込み定期登録",
+        description="Embedを作成し、毎日複数時刻に自動で再投稿するよう登録します（管理者のみ）",
+    )
+    @app_commands.describe(投稿先="投稿先チャンネル（省略時はこのチャンネル）")
+    @app_commands.guild_only()
+    async def embed_schedule_create(
+        self,
+        interaction: discord.Interaction,
+        投稿先: discord.TextChannel | None = None,
+    ) -> None:
+        """Open the preview editor in schedule mode."""
+        if not await self._check_schedule_admin(interaction):
+            return
+        channel = 投稿先 or interaction.channel
+        if channel is None:
+            await interaction.response.send_message(
+                "投稿先チャンネルが見つかりません。", ephemeral=True
+            )
+            return
+        view = EmbedEditorView(
+            self.bot,
+            interaction.guild.id,  # type: ignore[union-attr]
+            interaction.user.id,
+            channel,
+            purpose="schedule",
+        )
+        await interaction.response.send_message(
+            content=view._status_text(),
+            embed=view.draft.build_embed(),
+            view=view,
+            ephemeral=True,
+        )
+        try:
+            view.message = await interaction.original_response()
+        except discord.NotFound:
+            view.message = None
+
+    @app_commands.command(
+        name="埋め込み定期一覧",
+        description="登録済みの定期再投稿を一覧表示し、管理します（管理者のみ）",
+    )
+    @app_commands.guild_only()
+    async def embed_schedule_list(
+        self, interaction: discord.Interaction
+    ) -> None:
+        """List all of this guild's schedules and open management."""
+        if not await self._check_schedule_admin(interaction):
+            return
+        # The DB query comes first in user time: answer first.
+        await interaction.response.defer(ephemeral=True)
+        schedules = await self.bot.schedule_repo.list_for_guild(  # type: ignore[attr-defined]
+            interaction.guild.id  # type: ignore[union-attr]
+        )
+        if not schedules:
+            await interaction.followup.send(
+                "登録されている定期再投稿はありません。",
+                ephemeral=True,
+            )
+            return
+        view = EmbedScheduleListView(
+            self.bot,
+            interaction.guild.id,  # type: ignore[union-attr]
+            interaction.user.id,
+            schedules,
+        )
+        list_message = await interaction.followup.send(
+            content=(
+                f"定期再投稿が{len(schedules)}件登録されています。"
+                "管理するものを選んでください。"
+            ),
+            view=view,
+            ephemeral=True,
+            wait=True,
+        )
+        view.message = list_message
 
 
 async def setup(bot: commands.Bot) -> None:

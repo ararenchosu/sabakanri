@@ -16,7 +16,7 @@ import aiosqlite
 
 logger = logging.getLogger("universal_bot.database")
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # Migration number -> SQL statements, applied in order, each inside one
 # transaction together with the schema_version update.
@@ -70,6 +70,29 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
             left_at  TEXT
         )
         """,
+    ),
+    2: (
+        # Embed schedules: multi-time daily recurring reposts of a
+        # stored embed (see cogs.embed_post).  embed_json is the full
+        # discord.Embed.to_dict() payload, times_json a JSON list of
+        # "HH:MM" strings (JST).  last_run_key is "YYYY-MM-DD:HH:MM"
+        # of the most recent repost, so a restart never double-posts.
+        """
+        CREATE TABLE IF NOT EXISTS embed_schedules (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id     INTEGER NOT NULL,
+            channel_id   INTEGER NOT NULL,
+            message_id   INTEGER,
+            embed_json   TEXT    NOT NULL,
+            times_json   TEXT    NOT NULL,
+            enabled      INTEGER NOT NULL DEFAULT 1,
+            created_by   INTEGER NOT NULL,
+            created_at   TEXT    NOT NULL,
+            last_run_key TEXT
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_embed_schedules_guild "
+        "ON embed_schedules (guild_id, id)",
     ),
 }
 

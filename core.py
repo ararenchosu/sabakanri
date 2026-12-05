@@ -19,6 +19,7 @@ from cogs.panel import InfoPanelView
 from database.db import Database
 from database.repositories import (
     AuditRepository,
+    EmbedScheduleRepository,
     GuildPresenceRepository,
     SettingsRepository,
     WarningRepository,
@@ -48,6 +49,7 @@ class UniversalBot(commands.Bot):
         self.settings_repo = SettingsRepository(self.db)
         self.warning_repo = WarningRepository(self.db)
         self.audit_repo = AuditRepository(self.db)
+        self.schedule_repo = EmbedScheduleRepository(self.db)
         self.presence_repo = GuildPresenceRepository(self.db)
         self.settings_service = SettingsService(self.settings_repo)
         self.audit_service = AuditService(self.audit_repo)

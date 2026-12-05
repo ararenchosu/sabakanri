@@ -5,6 +5,7 @@ Every method takes ``guild_id`` and every query filters on it.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -202,6 +203,174 @@ class AuditRepository:
             )
             for r in rows
         ]
+
+
+@dataclass(frozen=True)
+class EmbedSchedule:
+    """One recurring embed repost registration inside one guild.
+
+    ``embed_json`` is the stored ``discord.Embed.to_dict()`` payload
+    and ``times`` the daily JST repost times (``"HH:MM"``, sorted).
+    ``message_id`` is the currently posted copy (replaced on every
+    repost); ``last_run_key`` is ``"YYYY-MM-DD:HH:MM"`` of the last
+    completed run, which keeps restarts from posting twice.
+    """
+
+    id: int
+    guild_id: int
+    channel_id: int
+    message_id: int | None
+    embed_json: str
+    times: tuple[str, ...]
+    enabled: bool
+    created_by: int
+    created_at: str
+    last_run_key: str | None
+
+    def embed_dict(self) -> dict:
+        """Return the stored embed payload as a dict."""
+        return json.loads(self.embed_json)
+
+
+def _row_to_schedule(r) -> EmbedSchedule:
+    return EmbedSchedule(
+        id=int(r["id"]),
+        guild_id=int(r["guild_id"]),
+        channel_id=int(r["channel_id"]),
+        message_id=int(r["message_id"]) if r["message_id"] is not None else None,
+        embed_json=str(r["embed_json"]),
+        times=tuple(json.loads(r["times_json"])),
+        enabled=bool(r["enabled"]),
+        created_by=int(r["created_by"]),
+        created_at=str(r["created_at"]),
+        last_run_key=str(r["last_run_key"]) if r["last_run_key"] else None,
+    )
+
+
+class EmbedScheduleRepository:
+    """Recurring embed repost schedules, scoped per guild.
+
+    The only cross-guild method is :meth:`list_all_enabled`, used by
+    the background repost loop; every user-facing query filters on
+    ``guild_id``.
+    """
+
+    def __init__(self, db: Database) -> None:
+        self._db = db
+
+    async def create(
+        self,
+        guild_id: int,
+        channel_id: int,
+        embed_json: str,
+        times: list[str] | tuple[str, ...],
+        created_by: int,
+    ) -> EmbedSchedule:
+        """Register a schedule and return it (not yet posted)."""
+        conn = self._db.conn
+        cursor = await conn.execute(
+            "INSERT INTO embed_schedules "
+            "(guild_id, channel_id, message_id, embed_json, times_json, "
+            "enabled, created_by, created_at, last_run_key) "
+            "VALUES (?, ?, NULL, ?, ?, 1, ?, ?, NULL)",
+            (
+                guild_id,
+                channel_id,
+                embed_json,
+                json.dumps(list(times)),
+                created_by,
+                now_iso(),
+            ),
+        )
+        await conn.commit()
+        schedule = await self.get(guild_id, int(cursor.lastrowid))
+        assert schedule is not None  # just inserted in this guild
+        return schedule
+
+    async def get(
+        self, guild_id: int, schedule_id: int
+    ) -> EmbedSchedule | None:
+        """Return one schedule of a guild, or None."""
+        async with self._db.conn.execute(
+            "SELECT * FROM embed_schedules "
+            "WHERE guild_id = ? AND id = ?",
+            (guild_id, schedule_id),
+        ) as cur:
+            row = await cur.fetchone()
+        return _row_to_schedule(row) if row else None
+
+    async def list_for_guild(self, guild_id: int) -> list[EmbedSchedule]:
+        """List all schedules of one guild, oldest first."""
+        async with self._db.conn.execute(
+            "SELECT * FROM embed_schedules WHERE guild_id = ? "
+            "ORDER BY id ASC",
+            (guild_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [_row_to_schedule(r) for r in rows]
+
+    async def list_all_enabled(self) -> list[EmbedSchedule]:
+        """List every enabled schedule (background loop only)."""
+        async with self._db.conn.execute(
+            "SELECT * FROM embed_schedules WHERE enabled = 1 "
+            "ORDER BY id ASC"
+        ) as cur:
+            rows = await cur.fetchall()
+        return [_row_to_schedule(r) for r in rows]
+
+    async def update_times(
+        self,
+        guild_id: int,
+        schedule_id: int,
+        times: list[str] | tuple[str, ...],
+    ) -> bool:
+        """Replace the repost times. Returns True when it existed."""
+        conn = self._db.conn
+        cursor = await conn.execute(
+            "UPDATE embed_schedules SET times_json = ? "
+            "WHERE guild_id = ? AND id = ?",
+            (json.dumps(list(times)), guild_id, schedule_id),
+        )
+        await conn.commit()
+        return cursor.rowcount > 0
+
+    async def update_run(
+        self,
+        guild_id: int,
+        schedule_id: int,
+        message_id: int | None,
+        last_run_key: str | None = None,
+    ) -> bool:
+        """Record the latest posted copy (and run key, when given)."""
+        conn = self._db.conn
+        if last_run_key is None:
+            cursor = await conn.execute(
+                "UPDATE embed_schedules SET message_id = ? "
+                "WHERE guild_id = ? AND id = ?",
+                (message_id, guild_id, schedule_id),
+            )
+        else:
+            cursor = await conn.execute(
+                "UPDATE embed_schedules SET message_id = ?, "
+                "last_run_key = ? WHERE guild_id = ? AND id = ?",
+                (message_id, last_run_key, guild_id, schedule_id),
+            )
+        await conn.commit()
+        return cursor.rowcount > 0
+
+    async def delete(self, guild_id: int, schedule_id: int) -> bool:
+        """Delete one schedule record. Returns True when it existed.
+
+        Only the record is removed; an already posted message is left
+        untouched in its channel.
+        """
+        conn = self._db.conn
+        cursor = await conn.execute(
+            "DELETE FROM embed_schedules WHERE guild_id = ? AND id = ?",
+            (guild_id, schedule_id),
+        )
+        await conn.commit()
+        return cursor.rowcount > 0
 
 
 class GuildPresenceRepository:
