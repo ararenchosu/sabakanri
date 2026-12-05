@@ -1,16 +1,22 @@
-"""/埋め込み投稿: administrators build a bot embed in a preview editor.
+"""/埋め込み投稿 and /埋め込み編集: bot embeds via a preview editor.
 
-The command opens an ephemeral editor that shows a live preview of the
-draft embed.  Each field is edited separately (text fields via a
+/埋め込み投稿 opens an ephemeral editor that shows a live preview of
+the draft embed.  Each field is edited separately (text fields via a
 single-field modal, the colour via a preset select or a custom HEX
 modal, the target via a channel select) and the preview is redrawn
 after every change, so the admin sees the finished embed before
 posting it.
+
+/埋め込み編集 lists the bot's own embed messages in the channel it
+was run in, loads the chosen one into the same editor, and overwrites
+the original message in place on save, preserving embed elements the
+editor does not manage (fields, author, thumbnail, ...).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 import discord
 from discord import app_commands
@@ -18,6 +24,7 @@ from discord.ext import commands
 
 from config.defaults import DEFAULT_EMBED_COLOR
 from services.permissions import is_admin
+from utils.timeutil import format_jst
 from utils.validation import is_valid_http_url, parse_color
 
 TITLE_MAX = 256
@@ -156,6 +163,105 @@ class EmbedDraft:
         return embed
 
 
+# -- /埋め込み編集 picker helpers (pure functions, unit tested) ------
+
+EDITABLE_HISTORY_LIMIT = 100
+EDITABLE_PICKER_LIMIT = 25
+LABEL_MAX = 100
+UNTITLED_LABEL = "（無題のEmbed）"
+
+
+def is_editable_embed_message(message: object, bot_id: int | None) -> bool:
+    """True when *message* was posted by this bot and carries an embed."""
+    if bot_id is None:
+        return False
+    author = getattr(message, "author", None)
+    if getattr(author, "id", None) != bot_id:
+        return False
+    return bool(getattr(message, "embeds", None))
+
+
+def _created_at_key(message: object) -> datetime:
+    value = getattr(message, "created_at", None)
+    if not isinstance(value, datetime):
+        return datetime.min.replace(tzinfo=timezone.utc)
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def filter_editable_messages(
+    messages: list,
+    bot_id: int | None,
+    limit: int = EDITABLE_PICKER_LIMIT,
+) -> list:
+    """Bot-authored embed messages only, newest first, capped at *limit*."""
+    editable = [m for m in messages if is_editable_embed_message(m, bot_id)]
+    editable.sort(key=_created_at_key, reverse=True)
+    return editable[:limit]
+
+
+def picker_option_label(embed: discord.Embed) -> str:
+    """Select label for one embed: title, else description, else fallback."""
+    title = (embed.title or "").strip()
+    if title:
+        label = title
+    else:
+        description = (embed.description or "").strip()
+        first_line = description.splitlines()[0].strip() if description else ""
+        label = first_line or UNTITLED_LABEL
+    if len(label) > LABEL_MAX:
+        label = label[: LABEL_MAX - 1] + "…"
+    return label
+
+
+def picker_option_description(message: object) -> str:
+    """Select description for one message: its posted time in JST."""
+    created_at = getattr(message, "created_at", None)
+    if isinstance(created_at, datetime):
+        return f"{format_jst(created_at)} 投稿"
+    return "日時不明"
+
+
+def draft_from_embed(embed: discord.Embed) -> EmbedDraft:
+    """Load the editor-managed fields of an existing *embed* as a draft."""
+    color = embed.color.value if embed.color is not None else DEFAULT_EMBED_COLOR
+    image = embed.image.url if embed.image is not None else None
+    footer = embed.footer.text if embed.footer is not None else None
+    return EmbedDraft(
+        title=embed.title or "",
+        body=embed.description or "",
+        color=color,
+        image_url=image or None,
+        footer=footer or None,
+    )
+
+
+def merge_draft_into_embed(
+    original: discord.Embed, draft: EmbedDraft
+) -> discord.Embed:
+    """Apply the draft onto a copy of *original* and return the copy.
+
+    Only the editor-managed fields (title / body / colour / image /
+    footer) are replaced; everything the editor does not handle
+    (fields, author, thumbnail, timestamp, url, video, ...) survives
+    untouched.
+    """
+    merged = discord.Embed.from_dict(original.to_dict())
+    merged.title = draft.title or None
+    merged.description = draft.body or None
+    merged.color = discord.Color(draft.color)
+    if draft.image_url:
+        merged.set_image(url=draft.image_url)
+    else:
+        merged.set_image(url=None)
+    if draft.footer:
+        merged.set_footer(text=draft.footer)
+    else:
+        merged.remove_footer()
+    return merged
+
+
 # Field key -> (modal title, label, style, max_length)
 _FIELD_SPECS: dict[str, tuple[str, str, discord.TextStyle, int]] = {
     "title": ("タイトルを編集", "タイトル", discord.TextStyle.short, TITLE_MAX),
@@ -237,20 +343,30 @@ class _ActionSelect(discord.ui.Select):
     """Main editor menu: edit actions plus post / cancel."""
 
     def __init__(self, editor: "EmbedEditorView") -> None:
+        options = [
+            discord.SelectOption(label="タイトルを編集", value="edit_title"),
+            discord.SelectOption(label="本文を編集", value="edit_body"),
+            discord.SelectOption(label="色を選ぶ", value="choose_color"),
+            discord.SelectOption(label="画像を設定", value="edit_image"),
+            discord.SelectOption(label="フッターを編集", value="edit_footer"),
+        ]
+        if not editor.is_edit_mode:
+            # Edit mode always overwrites the original message in its
+            # own channel, so there is no target to choose.
+            options.append(
+                discord.SelectOption(label="投稿先を選ぶ", value="choose_channel")
+            )
+        options += [
+            discord.SelectOption(
+                label=editor.final_action_label, value="post", emoji="✅"
+            ),
+            discord.SelectOption(label="キャンセル", value="cancel", emoji="✖️"),
+        ]
         super().__init__(
             placeholder="編集する項目を選んでください",
             custom_id="universal:embed_post:action",
             row=0,
-            options=[
-                discord.SelectOption(label="タイトルを編集", value="edit_title"),
-                discord.SelectOption(label="本文を編集", value="edit_body"),
-                discord.SelectOption(label="色を選ぶ", value="choose_color"),
-                discord.SelectOption(label="画像を設定", value="edit_image"),
-                discord.SelectOption(label="フッターを編集", value="edit_footer"),
-                discord.SelectOption(label="投稿先を選ぶ", value="choose_channel"),
-                discord.SelectOption(label="投稿する", value="post", emoji="✅"),
-                discord.SelectOption(label="キャンセル", value="cancel", emoji="✖️"),
-            ],
+            options=options,
         )
         self._editor = editor
 
@@ -323,16 +439,40 @@ class EmbedEditorView(discord.ui.View):
         guild_id: int,
         author_id: int,
         target_channel: discord.abc.Messageable,
+        *,
+        edit_target: discord.Message | None = None,
     ) -> None:
         super().__init__(timeout=900)
         self.bot = bot
         self.guild_id = guild_id
         self.author_id = author_id
         self.target_channel = target_channel
-        self.draft = EmbedDraft()
+        # Edit mode (/埋め込み編集): the message being overwritten and
+        # its original embed, whose unmanaged elements are preserved.
+        self.edit_target = edit_target
+        self.original_embed: discord.Embed | None = (
+            edit_target.embeds[0]
+            if edit_target is not None and edit_target.embeds
+            else None
+        )
+        self.draft = (
+            draft_from_embed(self.original_embed)
+            if self.original_embed is not None
+            else EmbedDraft()
+        )
         self.mode: str | None = None  # None | "color" | "channel"
         self.message: discord.Message | None = None
         self._rebuild()
+
+    @property
+    def is_edit_mode(self) -> bool:
+        """True when this editor overwrites an existing message."""
+        return self.edit_target is not None
+
+    @property
+    def final_action_label(self) -> str:
+        """Label of the finishing menu entry (post vs. overwrite)."""
+        return "上書き保存する" if self.is_edit_mode else "投稿する"
 
     # -- access control ------------------------------------------------
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -354,9 +494,28 @@ class EmbedEditorView(discord.ui.View):
         elif self.mode == "channel":
             self.add_item(_TargetChannelSelect(self))
 
+    def _preview_embed(self) -> discord.Embed:
+        """The embed shown as the live preview.
+
+        Edit mode previews the merged result (draft applied onto the
+        original embed) so preserved elements stay visible.
+        """
+        if self.is_edit_mode and self.original_embed is not None:
+            return merge_draft_into_embed(self.original_embed, self.draft)
+        return self.draft.build_embed()
+
     def _status_text(self) -> str:
         mention = getattr(self.target_channel, "mention", None)
         target = mention or f"#{getattr(self.target_channel, 'name', '不明')}"
+        if self.is_edit_mode:
+            return (
+                "**埋め込み編集エディタ**（プレビュー表示中）\n"
+                f"対象: {target} のメッセージ `{self.edit_target.id}`"  # type: ignore[union-attr]
+                f" ／ 色: `{format_hex(self.draft.color)}`\n"
+                "下のメニューから項目を編集し、最後に「上書き保存する」を"
+                "選んでください。エディタで扱わない要素（フィールド等）は"
+                "そのまま保持されます。"
+            )
         return (
             "**埋め込み投稿エディタ**（プレビュー表示中）\n"
             f"投稿先: {target} ／ 色: `{format_hex(self.draft.color)}`\n"
@@ -375,7 +534,7 @@ class EmbedEditorView(discord.ui.View):
             self._rebuild()
             await interaction.edit_original_response(
                 content=self._status_text(),
-                embed=self.draft.build_embed(),
+                embed=self._preview_embed(),
                 view=self,
             )
         except discord.NotFound:
@@ -387,7 +546,7 @@ class EmbedEditorView(discord.ui.View):
             self._rebuild()
             await interaction.response.edit_message(
                 content=self._status_text(),
-                embed=self.draft.build_embed(),
+                embed=self._preview_embed(),
                 view=self,
             )
         except discord.NotFound:
@@ -431,9 +590,11 @@ class EmbedEditorView(discord.ui.View):
             await self._post(interaction)
             return
         if value == "cancel":
-            await self._finish(
-                interaction, "埋め込み投稿をキャンセルしました。（投稿していません）"
-            )
+            if self.is_edit_mode:
+                text = "埋め込み編集をキャンセルしました。（元のメッセージは変更していません）"
+            else:
+                text = "埋め込み投稿をキャンセルしました。（投稿していません）"
+            await self._finish(interaction, text)
             return
 
     async def handle_color(self, interaction: discord.Interaction, value: str) -> None:
@@ -470,7 +631,13 @@ class EmbedEditorView(discord.ui.View):
         await self._redraw(interaction)
 
     async def _post(self, interaction: discord.Interaction) -> None:
-        """Post the finished embed, then close the editor as completed."""
+        """Post the finished embed, then close the editor as completed.
+
+        In edit mode this instead overwrites the original message.
+        """
+        if self.is_edit_mode:
+            await self._save_edit(interaction)
+            return
         try:
             if not interaction.response.is_done():
                 await interaction.response.defer()
@@ -509,6 +676,61 @@ class EmbedEditorView(discord.ui.View):
             embed=embed,
         )
 
+    async def _save_edit(self, interaction: discord.Interaction) -> None:
+        """Overwrite the original message with the merged embed."""
+        target = self.edit_target
+        if target is None or self.original_embed is None:  # pragma: no cover
+            return
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.defer()
+        except discord.NotFound:
+            return
+        try:
+            self.draft.build_embed()  # length / URL validation only
+            merged = merge_draft_into_embed(self.original_embed, self.draft)
+        except ValueError as exc:
+            try:
+                await interaction.followup.send(str(exc), ephemeral=True)
+            except discord.NotFound:
+                return
+            return
+        try:
+            # No view argument: the posted message keeps no components.
+            await target.edit(embed=merged)
+        except discord.Forbidden:
+            try:
+                await interaction.followup.send(
+                    "そのメッセージを編集する権限がありません。",
+                    ephemeral=True,
+                )
+            except discord.NotFound:
+                return
+            return
+        except discord.NotFound:
+            try:
+                await interaction.followup.send(
+                    "対象のメッセージが見つかりませんでした"
+                    "（削除された可能性があります）。",
+                    ephemeral=True,
+                )
+            except discord.NotFound:
+                return
+            return
+        channel_id = getattr(target.channel, "id", "")
+        await self.bot.audit_service.log(  # type: ignore[attr-defined]
+            self.guild_id,
+            self.author_id,
+            "embed_post.edit",
+            target_id=target.id,
+            detail=f"channel={channel_id} message={target.id}",
+        )
+        await self._finish(
+            interaction,
+            f"上書き保存しました。メッセージID: `{target.id}`",
+            embed=merged,
+        )
+
     async def _finish(
         self,
         interaction: discord.Interaction,
@@ -533,8 +755,104 @@ class EmbedEditorView(discord.ui.View):
             return
 
 
+class _EditableEmbedSelect(discord.ui.Select):
+    """Picker menu listing the editable embeds of one channel."""
+
+    def __init__(self, picker: "EmbedEditPickerView", messages: list) -> None:
+        super().__init__(
+            placeholder="編集するEmbedを選んでください",
+            custom_id="universal:embed_edit:picker",
+            row=0,
+            options=[
+                discord.SelectOption(
+                    label=picker_option_label(message.embeds[0]),
+                    description=picker_option_description(message),
+                    value=str(message.id),
+                )
+                for message in messages
+            ],
+        )
+        self._picker = picker
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        value = self.values[0] if self.values else ""
+        await self._picker.handle_select(interaction, value)
+
+
+class EmbedEditPickerView(discord.ui.View):
+    """Session picker for /埋め込み編集; state lives in this instance."""
+
+    def __init__(
+        self,
+        bot: commands.Bot,
+        guild_id: int,
+        author_id: int,
+        messages: list,
+    ) -> None:
+        super().__init__(timeout=900)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.author_id = author_id
+        self._messages = {str(m.id): m for m in messages}
+        self.message: discord.Message | None = None
+        self.add_item(_EditableEmbedSelect(self, messages))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Only the admin who ran /埋め込み編集 may use the picker."""
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                "この選択メニューは実行した管理者だけが操作できます。",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    async def on_timeout(self) -> None:
+        """Disable the picker when the session expires."""
+        for item in self.children:
+            item.disabled = True  # type: ignore[attr-defined]
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except (discord.NotFound, discord.HTTPException):
+                return
+
+    async def handle_select(
+        self, interaction: discord.Interaction, value: str
+    ) -> None:
+        """Replace the picker with the preview editor for the choice."""
+        target = self._messages.get(value)
+        if target is None:
+            try:
+                await interaction.response.send_message(
+                    "対象のメッセージが見つかりませんでした。",
+                    ephemeral=True,
+                )
+            except discord.NotFound:
+                return
+            return
+        editor = EmbedEditorView(
+            self.bot,
+            self.guild_id,
+            self.author_id,
+            target.channel,
+            edit_target=target,
+        )
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.edit_message(
+                    content=editor._status_text(),
+                    embed=editor._preview_embed(),
+                    view=editor,
+                )
+        except discord.NotFound:
+            return
+        editor.message = self.message
+        self.stop()
+
+
 class EmbedPost(commands.Cog):
-    """/埋め込み投稿 command (administrators only)."""
+    """/埋め込み投稿 and /埋め込み編集 commands (administrators only)."""
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
@@ -587,6 +905,75 @@ class EmbedPost(commands.Cog):
             view.message = await interaction.original_response()
         except discord.NotFound:
             view.message = None
+
+    @app_commands.command(
+        name="埋め込み編集",
+        description="このチャンネルでBOTが投稿したEmbedを選んで編集します（管理者のみ）",
+    )
+    @app_commands.guild_only()
+    async def embed_edit(self, interaction: discord.Interaction) -> None:
+        """Pick one of this channel's bot embeds and open it in the editor.
+
+        The target channel is always the channel the command ran in.
+        """
+        if not isinstance(interaction.user, discord.Member) or not is_admin(
+            interaction.user
+        ):
+            await interaction.response.send_message(
+                "このコマンドは管理者のみ使用できます。", ephemeral=True
+            )
+            return
+        if not await self.bot.settings_service.is_feature_enabled(  # type: ignore[attr-defined]
+            interaction.guild.id, "embed_post"  # type: ignore[union-attr]
+        ):
+            await interaction.response.send_message(
+                "埋め込み投稿はこのサーバーでOFFになっています。", ephemeral=True
+            )
+            return
+        channel = interaction.channel
+        if channel is None or not hasattr(channel, "history"):
+            await interaction.response.send_message(
+                "このチャンネルでは使用できません。", ephemeral=True
+            )
+            return
+        # The history fetch is slow: answer the interaction first.
+        await interaction.response.defer(ephemeral=True)
+        try:
+            history = [
+                message
+                async for message in channel.history(  # type: ignore[union-attr]
+                    limit=EDITABLE_HISTORY_LIMIT
+                )
+            ]
+        except discord.Forbidden:
+            await interaction.followup.send(
+                "このチャンネルの履歴を読む権限がありません。", ephemeral=True
+            )
+            return
+        bot_id = self.bot.user.id if self.bot.user is not None else None
+        editable = filter_editable_messages(history, bot_id)
+        if not editable:
+            await interaction.followup.send(
+                "このチャンネルに編集できるEmbedはありません。",
+                ephemeral=True,
+            )
+            return
+        view = EmbedEditPickerView(
+            self.bot,
+            interaction.guild.id,  # type: ignore[union-attr]
+            interaction.user.id,
+            editable,
+        )
+        picker_message = await interaction.followup.send(
+            content=(
+                f"編集できるEmbedが{len(editable)}件あります。"
+                "編集するものを選んでください。"
+            ),
+            view=view,
+            ephemeral=True,
+            wait=True,
+        )
+        view.message = picker_message
 
 
 async def setup(bot: commands.Bot) -> None:
